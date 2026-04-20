@@ -1,0 +1,106 @@
+services:
+  # ── DB Dashboard (MariaDB) ───────────────────────────────────────────────
+  dashboard-db:
+    image: mariadb:11.3
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-rootpassword_change_me}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-smartcanteen}
+      MARIADB_USER: ${MARIADB_USER:-smartcanteen}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:-smartcanteen_change_me}
+    volumes:
+      - dashboard_mariadb_data:/var/lib/mysql
+      - ./frontend/sql/001_init_schema.sql:/docker-entrypoint-initdb.d/001_init_schema.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Backend Dashboard (FastAPI Auth/Users) ───────────────────────────────
+  dashboard-api:
+    build:
+      context: ./frontend/backend
+      dockerfile: Dockerfile
+      target: dev
+    restart: unless-stopped
+    depends_on:
+      dashboard-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql+aiomysql://${MARIADB_USER:-smartcanteen}:${MARIADB_PASSWORD:-smartcanteen_change_me}@dashboard-db:3306/${MARIADB_DATABASE:-smartcanteen}
+      APP_NAME: ${APP_NAME:-SmartCanteen}
+      FRONTEND_URL: http://127.0.0.1:${FRONTEND_PORT:-3001}
+      CORS_ORIGINS: http://localhost:3000,http://localhost:3001,http://127.0.0.1:3000,http://127.0.0.1:3001
+      SMTP_ENABLED: "false"
+      SECRET_KEY: ${SECRET_KEY:-change_me_run_openssl_rand_hex_32}
+      ACCESS_TOKEN_EXPIRE_MINUTES: "15"
+      REFRESH_TOKEN_EXPIRE_DAYS: "30"
+      AI_API_URL: http://ai-api:8000/api/v1
+      CANTEEN_LAT: ${NEXT_PUBLIC_CANTEEN_LAT:-48.7739}
+      CANTEEN_LON: ${NEXT_PUBLIC_CANTEEN_LON:-2.0050}
+    ports:
+      - "${DASHBOARD_API_PORT:-8000}:8000"
+
+  # ── DB IA (Postgres) ─────────────────────────────────────────────────────
+  ai-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${AI_POSTGRES_DB:-smartcanteen_ai}
+      POSTGRES_USER: ${AI_POSTGRES_USER:-smartcanteen}
+      POSTGRES_PASSWORD: ${AI_POSTGRES_PASSWORD:-smartcanteen}
+    volumes:
+      - ai_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AI_POSTGRES_USER:-smartcanteen} -d ${AI_POSTGRES_DB:-smartcanteen_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Backend IA (FastAPI Predictions) ─────────────────────────────────────
+  ai-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    depends_on:
+      ai-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${AI_POSTGRES_USER:-smartcanteen}:${AI_POSTGRES_PASSWORD:-smartcanteen}@ai-db:5432/${AI_POSTGRES_DB:-smartcanteen_ai}
+      CORS_ORIGINS: http://localhost:${FRONTEND_PORT:-3001},http://127.0.0.1:${FRONTEND_PORT:-3001}
+    ports:
+      # expose sur 8001 pour éviter le conflit avec dashboard-api (8000)
+      - "${AI_API_PORT:-8001}:8000"
+
+  # ── Frontend (Next.js) ───────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
+      args:
+        # Base URL utilisée par le navigateur pour appeler le backend dashboard (auth/users)
+        NEXT_PUBLIC_API_URL: http://127.0.0.1:${DASHBOARD_API_PORT:-8000}/api
+        NEXT_PUBLIC_CANTEEN_LAT: ${NEXT_PUBLIC_CANTEEN_LAT:-48.7739}
+        NEXT_PUBLIC_CANTEEN_LON: ${NEXT_PUBLIC_CANTEEN_LON:-2.0050}
+    restart: unless-stopped
+    depends_on:
+      - dashboard-api
+      - ai-api
+    environment:
+      # Utilisé par les route handlers Next (/api/auth/*) côté serveur
+      API_URL: http://dashboard-api:8000/api
+      # Utilisé par le proxy IA Next (/api/ai/predictions) côté serveur
+      AI_API_URL: http://ai-api:8000/api/v1
+      # Nécessaire pour le middleware Edge (vérification JWT HS256)
+      SECRET_KEY: ${SECRET_KEY:-change_me_run_openssl_rand_hex_32}
+    ports:
+      - "${FRONTEND_PORT:-3001}:3000"
+
+volumes:
+  dashboard_mariadb_data:
+  ai_postgres_data:
